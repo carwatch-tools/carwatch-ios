@@ -16,6 +16,8 @@ final class MuseOvernightDiagnostics {
         var wakeupEstimate: AthenaWakeDetector.Estimate?
         var confirmedWakeup: Date?
         var usedMuseEstimate: Bool?
+        var lastSignalAt: Date?
+        var retainedChunkCount: Int?
     }
 
     struct Frame {
@@ -49,6 +51,7 @@ final class MuseOvernightDiagnostics {
     private var chunkURLs: [URL]
     private var chunk = Data()
     private var chunkStart: Date?
+    private var lastSignalAt: Date?
 
     static func storageDirectory() throws -> URL {
         let support = try FileManager.default.url(
@@ -64,9 +67,14 @@ final class MuseOvernightDiagnostics {
         ) else { return [] }
         return directories.compactMap { directory -> Recording? in
             guard let data = try? Data(contentsOf: directory.appendingPathComponent("manifest.json")),
-                  let recording = try? JSONDecoder.overnightDiagnostics.decode(Manifest.self, from: data).recording,
+                  var recording = try? JSONDecoder.overnightDiagnostics.decode(Manifest.self, from: data).recording,
                   directory.lastPathComponent == recording.id.uuidString,
                   recording.endedAt != nil else { return nil }
+            if recording.retainedChunkCount == nil {
+                recording.retainedChunkCount = try? FileManager.default.contentsOfDirectory(
+                    at: directory, includingPropertiesForKeys: nil
+                ).filter { $0.pathExtension == "bin" }.count
+            }
             return recording
         }
         .sorted { $0.startedAt > $1.startedAt }
@@ -106,29 +114,34 @@ final class MuseOvernightDiagnostics {
         }
         chunkURLs = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
             .filter { $0.pathExtension == "bin" }
+        if let latestChunk = chunkURLs.max(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            lastSignalAt = try Self.lastFrameDate(in: latestChunk)
+        }
         try writeManifest()
     }
 
     func append(_ frame: Frame, at date: Date) throws {
         guard !frame.isEmpty else { return }
         if let chunkStart, date.timeIntervalSince(chunkStart) >= Self.chunkDuration || date < chunkStart {
-            try flush()
-            try trim(at: date)
+            try checkpoint()
         }
         if chunkStart == nil { chunkStart = date }
         frame.append(to: &chunk, at: date)
+        lastSignalAt = max(lastSignalAt ?? date, date)
     }
 
-    func checkpoint(at date: Date) throws {
+    func checkpoint() throws {
         try flush()
-        try trim(at: date)
+        if let lastSignalAt { try trim(at: lastSignalAt) }
     }
 
     func finish(
         at date: Date, reason: String, estimate: AthenaWakeDetector.Estimate?,
         confirmedWakeup: Date?, usedMuseEstimate: Bool?
     ) throws {
-        try checkpoint(at: date)
+        try checkpoint()
+        recording.lastSignalAt = lastSignalAt
+        recording.retainedChunkCount = chunkURLs.count
         recording.endedAt = date
         recording.endReason = reason
         recording.wakeupEstimate = estimate
@@ -157,6 +170,25 @@ final class MuseOvernightDiagnostics {
         for url in expired {
             try FileManager.default.removeItem(at: url)
             chunkURLs.removeAll { $0 == url }
+        }
+    }
+
+    private static func lastFrameDate(in url: URL) throws -> Date? {
+        let data = try Data(contentsOf: url)
+        return data.withUnsafeBytes { bytes in
+            let headerSize = MemoryLayout<Int64>.size + MemoryLayout<UInt32>.size
+            var offset = 0
+            var lastMicros: Int64?
+            while bytes.count - offset >= headerSize {
+                let micros = Int64(littleEndian: bytes.loadUnaligned(fromByteOffset: offset, as: Int64.self))
+                let size = Int(UInt32(littleEndian: bytes.loadUnaligned(
+                    fromByteOffset: offset + MemoryLayout<Int64>.size, as: UInt32.self
+                )))
+                guard size <= bytes.count - offset - headerSize else { break }
+                lastMicros = micros
+                offset += headerSize + size
+            }
+            return lastMicros.map { Date(timeIntervalSince1970: Double($0) / 1_000_000) }
         }
     }
 

@@ -167,7 +167,7 @@ final class MuseOvernightMonitor: NSObject, ObservableObject {
 
     private func checkpointOvernightDiagnostics() {
         do {
-            try overnightCapture?.checkpoint(at: Date())
+            try overnightCapture?.checkpoint()
         } catch {
             overnightDiagnosticsFailed = true
         }

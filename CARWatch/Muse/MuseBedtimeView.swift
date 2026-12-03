@@ -99,7 +99,7 @@ struct MuseBedtimeView: View {
                         Button("Finish diagnostic recording") { monitor.stopOvernightDiagnostics() }
                     } else if monitor.canConfigureOvernightDiagnostics {
                         Toggle("Save overnight EEG and motion", isOn: $saveOvernightDiagnostics)
-                        Text("Start overnight tracking to record. CARWatch keeps the last two hours on this iPhone.")
+                        Text("Start overnight tracking to record. CARWatch keeps up to two hours ending at the last received signal.")
                             .foregroundStyle(.secondary)
                     }
                     if monitor.overnightDiagnosticsFailed {
@@ -115,6 +115,10 @@ struct MuseBedtimeView: View {
                             }
                         }
                         .disabled(preparingOvernightExport)
+                        if recording.retainedChunkCount == 0 {
+                            Text("No EEG or motion data in this recording.")
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     if preparingOvernightExport { ProgressView("Preparing overnight export…") }
                 }
@@ -123,7 +127,7 @@ struct MuseBedtimeView: View {
                     if let backup = alarmVM.nextBackupWakeup() {
                         let alarmScheduled = NotificationManager.instance.isWakeupAlarmScheduled(id: backup.id, at: backup.date)
                         LabeledContent("Scheduled wake-up time") {
-                            Text(backup.date, format: .dateTime.weekday().hour().minute())
+                            Text(backup.date, format: .dateTime.weekday().month().day().hour().minute())
                         }
                         if alarmScheduled {
                             Label("Backup alarm set", systemImage: "alarm.fill")
