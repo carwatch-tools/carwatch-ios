@@ -46,6 +46,7 @@ final class MuseOvernightMonitor: NSObject, ObservableObject {
     var estimate: AthenaWakeDetector.Estimate? { night?.estimate }
 
     static let alertPrefix = "muse-wakeup-"
+    private static let streamingPreset = "p21" // Four EEG channels and IMU, with the optical LEDs off.
     private static let service = CBUUID(string: "FE8D")
     private static let control = CBUUID(string: "273E0001-4C4D-454D-96BE-F03BAC821358")
     private static let eeg = CBUUID(string: "273E0013-4C4D-454D-96BE-F03BAC821358")
@@ -70,6 +71,9 @@ final class MuseOvernightMonitor: NSObject, ObservableObject {
     private var lastPublishedAt = Date.distantPast
     private var hadUsableSignal: Bool?
     private var lastQualityLogAt = Date.distantPast
+    private var batteryMeasuredAt: Date?
+    private var lastLoggedBattery: Int?
+    private var lastBatteryLogAt = Date.distantPast
     private var studyConfigured = false
 
     private override init() {
@@ -262,8 +266,14 @@ final class MuseOvernightMonitor: NSObject, ObservableObject {
         self.night = night
         save()
         log("MUSE_SESSION_STARTED", fields: [
-            "alert_enabled": alertOnDetection, "overnight_diagnostics": isOvernightDiagnosticsRecording
+            "alert_enabled": alertOnDetection, "overnight_diagnostics": isOvernightDiagnosticsRecording,
+            "streaming_preset": Self.streamingPreset
         ])
+        lastLoggedBattery = nil
+        lastBatteryLogAt = .distantPast
+        if let battery, let batteryMeasuredAt, now.timeIntervalSince(batteryMeasuredAt) < 60 {
+            recordBattery(battery, at: batteryMeasuredAt)
+        }
     }
 
     func completeWakeup(at wakeup: Date, usedEstimate: Bool) {
@@ -372,6 +382,7 @@ final class MuseOvernightMonitor: NSObject, ObservableObject {
         peripheral = nil
         clearSignal()
         battery = nil
+        batteryMeasuredAt = nil
         firmware = nil
         controlBuffer.removeAll()
     }
@@ -392,7 +403,7 @@ final class MuseOvernightMonitor: NSObject, ObservableObject {
     private func beginStreaming(_ device: CBPeripheral, control: CBCharacteristic) {
         streamTask?.cancel()
         streamTask = Task { @MainActor [weak self, weak device] in
-            let commands = ["v6", "s", "h", "p1041", "s", "dc001", "dc001", "L1", "s"]
+            let commands = ["v6", "s", "h", Self.streamingPreset, "s", "dc001", "dc001", "L1", "s"]
             for token in commands {
                 guard !Task.isCancelled, let device, device.state == .connected else { return }
                 let payload = Array((token + "\n").utf8)
@@ -437,7 +448,7 @@ final class MuseOvernightMonitor: NSObject, ObservableObject {
             overnightFrame?.addMotion(value)
             self.detector.addMotion(value, at: date)
         } battery: { percent in
-            if self.battery != percent { self.battery = percent }
+            self.recordBattery(percent, at: date)
         }
         capture?.receiveEEG(samples: eegSamples, at: date)
         if let overnightFrame {
@@ -473,6 +484,33 @@ final class MuseOvernightMonitor: NSObject, ObservableObject {
             }
         }
         if let result { record(result) }
+    }
+
+    private func recordBattery(_ percent: Int, at date: Date) {
+        batteryMeasuredAt = date
+        if battery != percent { battery = percent }
+
+        guard keepsOvernightConnection,
+              lastLoggedBattery.map({ abs($0 - percent) >= 5 }) ?? true
+              || date.timeIntervalSince(lastBatteryLogAt) >= 15 * 60 else { return }
+        lastLoggedBattery = percent
+        lastBatteryLogAt = date
+        log("MUSE_BATTERY", fields: [
+            "battery_percent": percent, "battery_ms": getUnixTimeMillisFromDate(date)
+        ])
+    }
+
+    private func connectionLogFields(_ error: Error? = nil) -> [String: Any] {
+        var fields: [String: Any] = [:]
+        if let battery, let batteryMeasuredAt {
+            fields["battery_percent"] = battery
+            fields["battery_ms"] = getUnixTimeMillisFromDate(batteryMeasuredAt)
+        }
+        if let error = error as NSError? {
+            fields["error_domain"] = error.domain
+            fields["error_code"] = error.code
+        }
+        return fields
     }
 
     private func receiveControl(_ data: Data) {
@@ -593,25 +631,31 @@ extension MuseOvernightMonitor: CBCentralManagerDelegate {
 
     func centralManager(_ central: CBCentralManager, didConnect device: CBPeripheral) {
         guard device == peripheral else { return }
+        if keepsOvernightConnection { log("MUSE_CONNECTED") }
         status = "Checking Athena sensors…"
         device.discoverServices([Self.service])
     }
 
     func centralManager(_ central: CBCentralManager, didFailToConnect device: CBPeripheral, error: Error?) {
         guard device == peripheral else { return }
+        if keepsOvernightConnection { log("MUSE_RECONNECT_FAILED", fields: connectionLogFields(error)) }
         fail("Could not connect to Muse. Try reconnecting.")
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral device: CBPeripheral, error: Error?) {
         guard device == peripheral else { return }
+        let fields = connectionLogFields(error)
         streamTask?.cancel()
         streamTask = nil
         clearSignal()
+        battery = nil
+        batteryMeasuredAt = nil
+        lastLoggedBattery = nil
         controlBuffer.removeAll()
         checkpointOvernightDiagnostics()
         refresh()
         if keepsOvernightConnection {
-            log("MUSE_DISCONNECTED")
+            log("MUSE_DISCONNECTED", fields: fields)
             status = "Muse disconnected. Reconnecting…"
             if central.state == .poweredOn {
                 central.connect(device)
