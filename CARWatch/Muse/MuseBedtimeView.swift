@@ -61,38 +61,6 @@ struct MuseBedtimeView: View {
                     }
                 }
 
-                Section("Signal diagnostics") {
-                    if monitor.diagnosticsRecording {
-                        if monitor.diagnosticsIncludeRawEEG {
-                            Label("Recording 50 Hz filter test", systemImage: "record.circle")
-                            Button("Mark fit change") { monitor.markDiagnosticFitChange() }
-                        } else {
-                            Label("Recording signal diagnostics", systemImage: "record.circle")
-                        }
-                        Button("Stop recording") { monitor.stopDiagnostics() }
-                    } else {
-                        Button("Record signal diagnostics") { monitor.startDiagnostics() }
-                            .disabled(!monitor.isConnected)
-                        Button("Record 50 Hz filter test") { monitor.startDiagnostics(recordFilterTest: true) }
-                            .disabled(!monitor.isConnected)
-                        if let data = monitor.diagnosticsData {
-                            Button("Export diagnostic log") {
-                                export(
-                                    data, type: .json,
-                                    filename: monitor.diagnosticsIncludeRawEEG
-                                        ? "CARWatch-Muse-50Hz-Wide-Test.json" : "CARWatch-Muse-Diagnostics.json"
-                                )
-                            }
-                        }
-                    }
-                    if monitor.diagnosticsFailed {
-                        Text("Could not create the diagnostic log.")
-                            .foregroundStyle(.secondary)
-                    }
-                    Text("The 50 Hz test includes up to five minutes of raw and filtered EEG in the export.")
-                        .foregroundStyle(.secondary)
-                }
-
                 Section("Overnight diagnostics") {
                     if monitor.isOvernightDiagnosticsRecording {
                         Label("Recording overnight EEG and motion", systemImage: "record.circle")
@@ -188,14 +156,11 @@ struct MuseBedtimeView: View {
                 now = date
                 monitor.refresh(at: date)
             }
-            .onDisappear {
-                monitor.stopDiagnostics()
-                monitor.closePreview()
-            }
+            .onDisappear { monitor.closePreview() }
             .fileExporter(
                 isPresented: $showDiagnosticExporter,
                 document: diagnosticDocument,
-                contentType: diagnosticDocument?.contentType ?? .json,
+                contentType: .zip,
                 defaultFilename: diagnosticDocument?.filename
             ) { result in
                 diagnosticDocument = nil
@@ -208,11 +173,6 @@ struct MuseBedtimeView: View {
                 if phase == .active { monitor.refresh() }
             }
         }
-    }
-
-    private func export(_ data: Data, type: UTType, filename: String) {
-        diagnosticDocument = MuseDiagnosticDocument(data: data, contentType: type, filename: filename)
-        showDiagnosticExporter = true
     }
 
     private func exportOvernight(_ recording: MuseOvernightDiagnostics.Recording) {
@@ -231,7 +191,8 @@ struct MuseBedtimeView: View {
                     return try Data(contentsOf: archive)
                 }.value
                 let date = recording.startedAt.formatted(.iso8601.year().month().day().dateSeparator(.dash))
-                export(data, type: .zip, filename: "CARWatch-Muse-Overnight-\(date).zip")
+                diagnosticDocument = MuseDiagnosticDocument(data: data, filename: "CARWatch-Muse-Overnight-\(date).zip")
+                showDiagnosticExporter = true
             } catch {
                 diagnosticExportError = true
             }
@@ -298,14 +259,12 @@ struct MuseBedtimeView: View {
 
 
 private struct MuseDiagnosticDocument: FileDocument {
-    static let readableContentTypes: [UTType] = [.json, .zip]
+    static let readableContentTypes: [UTType] = [.zip]
     let data: Data
-    let contentType: UTType
     let filename: String
 
-    init(data: Data, contentType: UTType, filename: String) {
+    init(data: Data, filename: String) {
         self.data = data
-        self.contentType = contentType
         self.filename = filename
     }
 
@@ -314,8 +273,7 @@ private struct MuseDiagnosticDocument: FileDocument {
             throw CocoaError(.fileReadCorruptFile)
         }
         self.data = data
-        contentType = configuration.contentType
-        filename = configuration.file.preferredFilename ?? "CARWatch-Muse-Diagnostics"
+        filename = configuration.file.preferredFilename ?? "CARWatch-Muse-Overnight.zip"
     }
 
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {

@@ -91,30 +91,10 @@ final class AthenaWakeDetector {
 
     static let electrodeNames = ["TP9", "AF7", "AF8", "TP10"]
 
-    struct ChannelDiagnostics: Encodable {
-        let quality: ChannelQuality
-        let minimumMicrovolts: Double
-        let maximumMicrovolts: Double
-        let peakToPeakMicrovolts: Double
-        let slowBandPower: Double
-        let fastBandPower: Double
-        let powerAround50Hz: Double
-        let powerAround60Hz: Double
-    }
-
-    struct WindowDiagnostics {
-        let receivedAt: Date
-        let receiveSpanSeconds: Double
-        let secondsSinceMotion: Double?
-        let channels: [String: ChannelDiagnostics]
-        let filteredChannels: [String: ChannelDiagnostics]
-    }
-
     private struct ChannelAnalysis {
         let quality: ChannelQuality
         var slow = 0.0
         var fast = 0.0
-        var diagnostics: ChannelDiagnostics?
     }
 
     static let sampleRate = 256
@@ -161,8 +141,7 @@ final class AthenaWakeDetector {
 
     func addEEG(
         _ a: Double, _ b: Double, _ c: Double, _ d: Double,
-        at date: Date, detectionFrom: Date?,
-        diagnostics: ((WindowDiagnostics) -> Void)? = nil
+        at date: Date, detectionFrom: Date?
     ) -> Estimate? {
         let gap = lastEEG.map { abs(date.timeIntervalSince($0)) }
         if let gap, gap > 3 { reset() }
@@ -189,21 +168,11 @@ final class AthenaWakeDetector {
 
         let secondsElapsed = date.timeIntervalSince(secondStartedAt)
         let analysis = zip(rawChannels, filteredChannels).map { raw, filtered in
-            Self.analyze(filtered, includeDiagnostics: diagnostics != nil, rawClipped: raw.contains(where: Self.isClipped))
+            Self.analyze(filtered, rawClipped: raw.contains(where: Self.isClipped))
         }
         let features = analysis.filter { $0.quality == .usable }
         channelQuality = analysis.map(\.quality)
 
-        if let diagnostics {
-            let raw = rawChannels.compactMap { Self.analyze($0, includeDiagnostics: true).diagnostics }
-            diagnostics(WindowDiagnostics(
-                receivedAt: date,
-                receiveSpanSeconds: secondsElapsed,
-                secondsSinceMotion: lastMotion.map { date.timeIntervalSince($0) },
-                channels: Dictionary(uniqueKeysWithValues: zip(Self.electrodeNames, raw)),
-                filteredChannels: Dictionary(uniqueKeysWithValues: zip(Self.electrodeNames, analysis.compactMap(\.diagnostics)))
-            ))
-        }
         clearWindow()
 
         guard features.count >= 2, (0.5...1.5).contains(secondsElapsed),
@@ -254,25 +223,15 @@ final class AthenaWakeDetector {
         abs(sample) >= 700
     }
 
-    private static func analyze(
-        _ samples: [Double], includeDiagnostics: Bool, rawClipped: Bool = false
-    ) -> ChannelAnalysis {
+    private static func analyze(_ samples: [Double], rawClipped: Bool) -> ChannelAnalysis {
         let low = samples.min() ?? 0
         let high = samples.max() ?? 0
         let peakToPeak = high - low
-        let amplitudeRejection: ChannelQuality?
         if rawClipped || isClipped(low) || isClipped(high) {
-            amplitudeRejection = .clipped
-        } else if peakToPeak < 4 {
-            amplitudeRejection = .flat
-        } else if peakToPeak > 250 {
-            amplitudeRejection = .largeSwings
-        } else {
-            amplitudeRejection = nil
+            return ChannelAnalysis(quality: .clipped)
         }
-        if let amplitudeRejection, !includeDiagnostics {
-            return ChannelAnalysis(quality: amplitudeRejection)
-        }
+        if peakToPeak < 4 { return ChannelAnalysis(quality: .flat) }
+        if peakToPeak > 250 { return ChannelAnalysis(quality: .largeSwings) }
 
         // Include all frequency bins in each band so an ordinary EEG peak
         // between the old test frequencies can contribute to signal quality.
@@ -296,16 +255,8 @@ final class AthenaWakeDetector {
         let powerAround50Hz = power(in: mainsBands[0])
         let powerAround60Hz = power(in: mainsBands[1])
         let mains = max(powerAround50Hz, powerAround60Hz)
-        let quality = amplitudeRejection ?? (slow + fast > 0 && mains < slow + fast ? .usable : .electricalNoise)
-        var result = ChannelAnalysis(quality: quality, slow: slow, fast: fast)
-        if includeDiagnostics {
-            result.diagnostics = ChannelDiagnostics(
-                quality: quality, minimumMicrovolts: low, maximumMicrovolts: high,
-                peakToPeakMicrovolts: peakToPeak, slowBandPower: slow, fastBandPower: fast,
-                powerAround50Hz: powerAround50Hz, powerAround60Hz: powerAround60Hz
-            )
-        }
-        return result
+        let quality: ChannelQuality = slow + fast > 0 && mains < slow + fast ? .usable : .electricalNoise
+        return ChannelAnalysis(quality: quality, slow: slow, fast: fast)
     }
 }
 

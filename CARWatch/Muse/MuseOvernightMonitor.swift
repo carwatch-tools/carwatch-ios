@@ -28,10 +28,6 @@ final class MuseOvernightMonitor: NSObject, ObservableObject {
     @Published private(set) var pairedName: String?
     @Published private(set) var firmware: String?
     @Published private var night: Night?
-    @Published private(set) var diagnosticsRecording = false
-    @Published private(set) var diagnosticsData: Data?
-    @Published private(set) var diagnosticsFailed = false
-    @Published private(set) var diagnosticsIncludeRawEEG = false
     @Published private(set) var overnightRecordings: [MuseOvernightDiagnostics.Recording] = []
     @Published private(set) var overnightDiagnosticsFailed = false
 
@@ -57,7 +53,6 @@ final class MuseOvernightMonitor: NSObject, ObservableObject {
     private let deviceKey = "muse.deviceID"
     private let nameKey = "muse.deviceName"
     private let detector = AthenaWakeDetector()
-    private var diagnosticCapture: MuseSignalDiagnostics?
     private var overnightCapture: MuseOvernightDiagnostics?
     private var central: CBCentralManager?
     private var peripheral: CBPeripheral?
@@ -101,9 +96,6 @@ final class MuseOvernightMonitor: NSObject, ObservableObject {
     }
 
     func refresh(at now: Date = Date()) {
-        if let diagnosticCapture, !diagnosticCapture.canContinue(at: now) {
-            stopDiagnostics(at: now)
-        }
         guard var night, now >= night.backupAt else { return }
         let wasCapturing = isOvernightDiagnosticsRecording
         finishOvernightDiagnostics(at: night.backupAt, reason: "backup_time_reached")
@@ -175,34 +167,6 @@ final class MuseOvernightMonitor: NSObject, ObservableObject {
         } catch {
             overnightDiagnosticsFailed = true
         }
-    }
-
-    func startDiagnostics(recordFilterTest: Bool = false) {
-        guard isConnected, diagnosticCapture == nil else { return }
-        diagnosticsData = nil
-        diagnosticsFailed = false
-        diagnosticCapture = MuseSignalDiagnostics(
-            startedAt: Date(), firmware: firmware, recordFilterTest: recordFilterTest
-        )
-        diagnosticsIncludeRawEEG = recordFilterTest
-        diagnosticsRecording = true
-    }
-
-    func markDiagnosticFitChange() {
-        diagnosticCapture?.markFitChange(at: Date())
-    }
-
-    func stopDiagnostics(at date: Date = Date()) {
-        guard let diagnosticCapture else { return }
-        self.diagnosticCapture = nil
-        do {
-            diagnosticsData = try diagnosticCapture.finish(
-                at: date, firmware: firmware, systemVersion: UIDevice.current.systemVersion
-            )
-        } catch {
-            diagnosticsFailed = true
-        }
-        diagnosticsRecording = false
     }
 
     func scan() {
@@ -323,11 +287,6 @@ final class MuseOvernightMonitor: NSObject, ObservableObject {
 
     func resetForStudy() {
         finish(reason: "study_reset")
-        diagnosticCapture = nil
-        diagnosticsData = nil
-        diagnosticsFailed = false
-        diagnosticsRecording = false
-        diagnosticsIncludeRawEEG = false
         defaults.removeObject(forKey: deviceKey)
         defaults.removeObject(forKey: nameKey)
         pairedName = nil
@@ -431,17 +390,13 @@ final class MuseOvernightMonitor: NSObject, ObservableObject {
                 Calendar.current.startOfDay(for: $0.backupAt)
             )
         } : nil
-        let capture = diagnosticCapture
-        capture?.receiveNotification(at: date)
-        let onWindow = capture.map { capture in capture.append }
         var overnightFrame = overnightCapture.map { _ in MuseOvernightDiagnostics.Frame() }
         var eegSamples = 0
         var result: AthenaWakeDetector.Estimate?
         AthenaPacket.decode(data) { a, b, c, d in
             overnightFrame?.addEEG(a, b, c, d)
-            capture?.appendFilterTestSample(a, b, c, d, at: date, startsNotification: eegSamples == 0)
             eegSamples += 1
-            if let estimate = self.detector.addEEG(a, b, c, d, at: date, detectionFrom: detectionFrom, diagnostics: onWindow) {
+            if let estimate = self.detector.addEEG(a, b, c, d, at: date, detectionFrom: detectionFrom) {
                 result = estimate
             }
         } motion: { value in
@@ -450,7 +405,6 @@ final class MuseOvernightMonitor: NSObject, ObservableObject {
         } battery: { percent in
             self.recordBattery(percent, at: date)
         }
-        capture?.receiveEEG(samples: eegSamples, at: date)
         if let overnightFrame {
             do {
                 try overnightCapture?.append(overnightFrame, at: date)

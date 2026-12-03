@@ -8,7 +8,6 @@
 
 /* Begin PBXBuildFile section */
 		AE0027A20000000000000005 /* MuseOvernightDiagnostics.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE0027A10000000000000005 /* MuseOvernightDiagnostics.swift */; };
-		AE0027A20000000000000004 /* MuseSignalDiagnostics.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE0027A10000000000000004 /* MuseSignalDiagnostics.swift */; };
 		AE0027A20000000000000003 /* MuseBedtimeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE0027A10000000000000003 /* MuseBedtimeView.swift */; };
 		AE0027A20000000000000002 /* MuseOvernightMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE0027A10000000000000002 /* MuseOvernightMonitor.swift */; };
 		AE0027A20000000000000001 /* AthenaWakeDetector.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE0027A10000000000000001 /* AthenaWakeDetector.swift */; };
@@ -56,7 +55,6 @@
 
 /* Begin PBXFileReference section */
 		AE0027A10000000000000005 /* MuseOvernightDiagnostics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Muse/MuseOvernightDiagnostics.swift; sourceTree = "<group>"; };
-		AE0027A10000000000000004 /* MuseSignalDiagnostics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Muse/MuseSignalDiagnostics.swift; sourceTree = "<group>"; };
 		AE0027A10000000000000003 /* MuseBedtimeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Muse/MuseBedtimeView.swift; sourceTree = "<group>"; };
 		AE0027A10000000000000002 /* MuseOvernightMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Muse/MuseOvernightMonitor.swift; sourceTree = "<group>"; };
 		AE0027A10000000000000001 /* AthenaWakeDetector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Muse/AthenaWakeDetector.swift; sourceTree = "<group>"; };
@@ -319,7 +317,6 @@
 			isa = PBXGroup;
 			children = (
 				AE0027A10000000000000003 /* MuseBedtimeView.swift */,
-				AE0027A10000000000000004 /* MuseSignalDiagnostics.swift */,
 				AE0027A10000000000000005 /* MuseOvernightDiagnostics.swift */,
 				AE0027A10000000000000002 /* MuseOvernightMonitor.swift */,
 				AE0027A10000000000000001 /* AthenaWakeDetector.swift */,
@@ -438,7 +435,6 @@
 				84CB0D8D2C4FAAC8004DF7EF /* DateHandling.swift in Sources */,
 				847C38222C241E8C007548E8 /* Bedtime View.swift in Sources */,
 				AE0027A20000000000000003 /* MuseBedtimeView.swift in Sources */,
-				AE0027A20000000000000004 /* MuseSignalDiagnostics.swift in Sources */,
 				AE0027A20000000000000005 /* MuseOvernightDiagnostics.swift in Sources */,
 				AE0027A20000000000000002 /* MuseOvernightMonitor.swift in Sources */,
 				AE0027A20000000000000001 /* AthenaWakeDetector.swift in Sources */,
