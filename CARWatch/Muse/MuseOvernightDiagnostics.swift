@@ -1,8 +1,9 @@
 import Foundation
 
 final class MuseOvernightDiagnostics {
-    static let retention: TimeInterval = 2 * 60 * 60
-    private static let chunkDuration: TimeInterval = 10
+    private static let checkpointInterval: TimeInterval = 10
+    private static let csvFilename = "signals.csv"
+    private static let csvHeader = Data("timestamp_unix_us,signal,TP9_uV,AF7_uV,AF8_uV,TP10_uV,gyro_magnitude_deg_s\n".utf8)
 
     struct Recording: Codable, Identifiable {
         let id: UUID
@@ -17,40 +18,36 @@ final class MuseOvernightDiagnostics {
         var confirmedWakeup: Date?
         var usedMuseEstimate: Bool?
         var lastSignalAt: Date?
-        var retainedChunkCount: Int?
+        var hasSamples: Bool?
     }
 
     struct Frame {
-        private var payload = Data()
+        private var rows: [String] = []
 
         mutating func addEEG(_ a: Double, _ b: Double, _ c: Double, _ d: Double) {
-            payload.append(1)
-            for sample in [a, b, c, d] {
-                let code = Int((sample * 16383 / 1450 + 8192).rounded())
-                payload.appendInteger(UInt16(max(0, min(16383, code))))
-            }
+            rows.append(",EEG,\(Float(a)),\(Float(b)),\(Float(c)),\(Float(d)),\n")
         }
 
         mutating func addMotion(_ magnitude: Double) {
-            payload.append(2)
-            payload.appendInteger(Float(magnitude).bitPattern)
+            rows.append(",motion,,,,,\(Float(magnitude))\n")
         }
 
-        fileprivate func append(to data: inout Data, at date: Date) {
-            guard !payload.isEmpty else { return }
-            data.appendInteger(Int64((date.timeIntervalSince1970 * 1_000_000).rounded()))
-            data.appendInteger(UInt32(payload.count))
-            data.append(payload)
+        fileprivate func append(to data: inout Data, at micros: Int64) {
+            let timestamp = String(micros)
+            for row in rows {
+                data.append(contentsOf: timestamp.utf8)
+                data.append(contentsOf: row.utf8)
+            }
         }
 
-        var isEmpty: Bool { payload.isEmpty }
+        var isEmpty: Bool { rows.isEmpty }
     }
 
     private let directory: URL
     private var recording: Recording
-    private var chunkURLs: [URL]
-    private var chunk = Data()
-    private var chunkStart: Date?
+    private let file: FileHandle
+    private var pendingRows = Data()
+    private var pendingSince: Date?
     private var lastSignalAt: Date?
 
     static func storageDirectory() throws -> URL {
@@ -70,10 +67,13 @@ final class MuseOvernightDiagnostics {
                   var recording = try? JSONDecoder.overnightDiagnostics.decode(Manifest.self, from: data).recording,
                   directory.lastPathComponent == recording.id.uuidString,
                   recording.endedAt != nil else { return nil }
-            if recording.retainedChunkCount == nil {
-                recording.retainedChunkCount = try? FileManager.default.contentsOfDirectory(
-                    at: directory, includingPropertiesForKeys: nil
-                ).filter { $0.pathExtension == "bin" }.count
+            if recording.hasSamples == nil {
+                if let size = try? directory.appendingPathComponent(csvFilename)
+                    .resourceValues(forKeys: [.fileSizeKey]).fileSize {
+                    recording.hasSamples = size > csvHeader.count
+                } else {
+                    recording.hasSamples = try? !legacyChunks(in: directory).isEmpty
+                }
             }
             return recording
         }
@@ -82,6 +82,10 @@ final class MuseOvernightDiagnostics {
 
     static func recordingDirectory(_ id: UUID, in root: URL) -> URL {
         root.appendingPathComponent(id.uuidString, isDirectory: true)
+    }
+
+    static func csvForExport(_ id: UUID, in root: URL) throws -> URL {
+        try ensureCSV(in: recordingDirectory(id, in: root))
     }
 
     static func addWakeupConfirmation(
@@ -112,27 +116,27 @@ final class MuseOvernightDiagnostics {
             guard manifest.recording.endedAt == nil else { throw CocoaError(.fileWriteFileExists) }
             self.recording = manifest.recording
         }
-        chunkURLs = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
-            .filter { $0.pathExtension == "bin" }
-        if let latestChunk = chunkURLs.max(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-            lastSignalAt = try Self.lastFrameDate(in: latestChunk)
-        }
+        let csv = try Self.ensureCSV(in: directory)
+        file = try FileHandle(forUpdating: csv)
+        lastSignalAt = try Self.prepareForAppend(file)
         try writeManifest()
     }
 
     func append(_ frame: Frame, at date: Date) throws {
         guard !frame.isEmpty else { return }
-        if let chunkStart, date.timeIntervalSince(chunkStart) >= Self.chunkDuration || date < chunkStart {
+        if let pendingSince, date.timeIntervalSince(pendingSince) >= Self.checkpointInterval || date < pendingSince {
             try checkpoint()
         }
-        if chunkStart == nil { chunkStart = date }
-        frame.append(to: &chunk, at: date)
+        if pendingSince == nil { pendingSince = date }
+        frame.append(to: &pendingRows, at: Int64((date.timeIntervalSince1970 * 1_000_000).rounded()))
         lastSignalAt = max(lastSignalAt ?? date, date)
     }
 
     func checkpoint() throws {
-        try flush()
-        if let lastSignalAt { try trim(at: lastSignalAt) }
+        guard !pendingRows.isEmpty else { return }
+        try Self.append(pendingRows, to: file)
+        pendingRows.removeAll(keepingCapacity: true)
+        pendingSince = nil
     }
 
     func finish(
@@ -141,7 +145,7 @@ final class MuseOvernightDiagnostics {
     ) throws {
         try checkpoint()
         recording.lastSignalAt = lastSignalAt
-        recording.retainedChunkCount = chunkURLs.count
+        recording.hasSamples = lastSignalAt != nil
         recording.endedAt = date
         recording.endReason = reason
         recording.wakeupEstimate = estimate
@@ -150,45 +154,105 @@ final class MuseOvernightDiagnostics {
         try writeManifest()
     }
 
-    private func flush() throws {
-        guard let chunkStart, !chunk.isEmpty else { return }
-        let micros = Int64((chunkStart.timeIntervalSince1970 * 1_000_000).rounded())
-        let url = directory.appendingPathComponent("\(micros)-\(UUID().uuidString).bin")
-        try chunk.write(to: url, options: Self.writeOptions)
-        chunkURLs.append(url)
-        chunk.removeAll(keepingCapacity: true)
-        self.chunkStart = nil
-    }
-
-    private func trim(at date: Date) throws {
-        let cutoff = Int64((date.addingTimeInterval(-Self.retention).timeIntervalSince1970 * 1_000_000).rounded())
-        let expired = chunkURLs.filter { url in
-            guard let prefix = url.lastPathComponent.split(separator: "-").first,
-                  let micros = Int64(prefix) else { return false }
-            return micros < cutoff
-        }
-        for url in expired {
-            try FileManager.default.removeItem(at: url)
-            chunkURLs.removeAll { $0 == url }
+    private static func append(_ data: Data, to file: FileHandle) throws {
+        let offset = try file.seekToEnd()
+        do {
+            try file.write(contentsOf: data)
+        } catch {
+            try? file.truncate(atOffset: offset)
+            throw error
         }
     }
 
-    private static func lastFrameDate(in url: URL) throws -> Date? {
-        let data = try Data(contentsOf: url)
-        return data.withUnsafeBytes { bytes in
-            let headerSize = MemoryLayout<Int64>.size + MemoryLayout<UInt32>.size
-            var offset = 0
-            var lastMicros: Int64?
-            while bytes.count - offset >= headerSize {
-                let micros = Int64(littleEndian: bytes.loadUnaligned(fromByteOffset: offset, as: Int64.self))
-                let size = Int(UInt32(littleEndian: bytes.loadUnaligned(
-                    fromByteOffset: offset + MemoryLayout<Int64>.size, as: UInt32.self
-                )))
-                guard size <= bytes.count - offset - headerSize else { break }
-                lastMicros = micros
-                offset += headerSize + size
+    private static func prepareForAppend(_ file: FileHandle) throws -> Date? {
+        let size = try file.seekToEnd()
+        let tailSize = min(size, 4096)
+        try file.seek(toOffset: size - tailSize)
+        guard let tail = try file.read(upToCount: Int(tailSize)), let newline = tail.lastIndex(of: 10) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        let completeSize = size - tailSize + UInt64(newline + 1)
+        if completeSize < size { try file.truncate(atOffset: completeSize) }
+        if completeSize == UInt64(csvHeader.count) { return nil }
+        guard let previousNewline = tail[..<newline].lastIndex(of: 10),
+              let comma = tail[(previousNewline + 1)..<newline].firstIndex(of: 44),
+              let micros = Int64(String(decoding: tail[(previousNewline + 1)..<comma], as: UTF8.self)) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return Date(timeIntervalSince1970: Double(micros) / 1_000_000)
+    }
+
+    private static func legacyChunks(in directory: URL) throws -> [URL] {
+        try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "bin" }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+    }
+
+    private static func ensureCSV(in directory: URL) throws -> URL {
+        let csv = directory.appendingPathComponent(csvFilename)
+        let manager = FileManager.default
+        guard !manager.fileExists(atPath: csv.path) else { return csv }
+        let chunks = try legacyChunks(in: directory)
+        if chunks.isEmpty {
+            try csvHeader.write(to: csv, options: writeOptions)
+            return csv
+        }
+
+        let temporary = directory.appendingPathComponent(UUID().uuidString + ".tmp")
+        defer { try? manager.removeItem(at: temporary) }
+        try csvHeader.write(to: temporary, options: writeOptions)
+        let output = try FileHandle(forWritingTo: temporary)
+        do {
+            for chunk in chunks {
+                let rows = try legacyCSVRows(from: Data(contentsOf: chunk))
+                try append(rows, to: output)
             }
-            return lastMicros.map { Date(timeIntervalSince1970: Double($0) / 1_000_000) }
+            try output.close()
+        } catch {
+            try? output.close()
+            throw error
+        }
+        try manager.moveItem(at: temporary, to: csv)
+        return csv
+    }
+
+    private static func legacyCSVRows(from data: Data) throws -> Data {
+        try data.withUnsafeBytes { bytes in
+            var rows = Data()
+            var offset = 0
+            while offset < bytes.count {
+                guard bytes.count - offset >= 12 else { throw CocoaError(.fileReadCorruptFile) }
+                let micros = Int64(littleEndian: bytes.loadUnaligned(fromByteOffset: offset, as: Int64.self))
+                let size = Int(UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: offset + 8, as: UInt32.self)))
+                offset += 12
+                guard size <= bytes.count - offset else { throw CocoaError(.fileReadCorruptFile) }
+                let end = offset + size
+                var frame = Frame()
+                while offset < end {
+                    let tag = bytes[offset]
+                    offset += 1
+                    switch tag {
+                    case 1:
+                        guard end - offset >= 8 else { throw CocoaError(.fileReadCorruptFile) }
+                        func microvolts(at index: Int) -> Double {
+                            let code = UInt16(littleEndian: bytes.loadUnaligned(fromByteOffset: index, as: UInt16.self))
+                            return (Double(code) - 8192) * 1450 / 16383
+                        }
+                        frame.addEEG(microvolts(at: offset), microvolts(at: offset + 2),
+                                     microvolts(at: offset + 4), microvolts(at: offset + 6))
+                        offset += 8
+                    case 2:
+                        guard end - offset >= 4 else { throw CocoaError(.fileReadCorruptFile) }
+                        let bits = UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
+                        frame.addMotion(Double(Float(bitPattern: bits)))
+                        offset += 4
+                    default:
+                        throw CocoaError(.fileReadCorruptFile)
+                    }
+                }
+                frame.append(to: &rows, at: micros)
+            }
+            return rows
         }
     }
 
@@ -213,21 +277,14 @@ final class MuseOvernightDiagnostics {
 
     private struct Manifest: Codable {
         var recording: Recording
-        var formatVersion = 1
+        var formatVersion = 2
         var sampleRateHz = AthenaWakeDetector.sampleRate
         var channelOrder = AthenaWakeDetector.electrodeNames
-        var retentionSeconds = MuseOvernightDiagnostics.retention
+        var retentionSeconds: TimeInterval?
         var filterCenterHz = Athena50HzNotch.centerFrequency
         var filterBandwidthHz = Athena50HzNotch.bandwidth
         var recordingTimestampUnits = "Unix milliseconds"
-        var binaryLayout = "Little-endian. Process .bin files by numeric filename prefix. Each frame: int64 Unix microseconds (host receipt time), uint32 payload byte length, then events. Event 1: uint8 tag 1 followed by four uint16 raw EEG codes in channel order; microvolts = (code - 8192) * 1450 / 16383. Event 2: uint8 tag 2 followed by float32 gyroscope magnitude in degrees/second. Samples within a frame share its timestamp."
-    }
-}
-
-private extension Data {
-    mutating func appendInteger<T: FixedWidthInteger>(_ value: T) {
-        var bytes = value.littleEndian
-        Swift.withUnsafeBytes(of: &bytes) { append(contentsOf: $0) }
+        var binaryLayout: String?
     }
 }
 

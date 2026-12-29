@@ -29,6 +29,7 @@ struct CARWatchApp: App {
                    checkPermissionsDuringOngoingStudy()
                 }
                 .onForeground {
+                    MuseOvernightMonitor.shared.refreshPauseTest()
                     checkPermissionsDuringOngoingStudy()
                 }
         }

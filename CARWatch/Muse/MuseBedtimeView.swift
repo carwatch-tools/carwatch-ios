@@ -1,7 +1,7 @@
 import SwiftUI
 import Combine
+import CoreTransferable
 import UniformTypeIdentifiers
-import ZIPFoundation
 
 struct MuseBedtimeView: View {
     @Environment(\.dismiss) private var dismiss
@@ -13,8 +13,9 @@ struct MuseBedtimeView: View {
     @State private var testScheduling = false
     @State private var clockBackupConfirmed = false
     @State private var now = Date()
+    @State private var overnightResumeAt = Date().addingTimeInterval(5 * 60 * 60)
     @State private var showDiagnosticExporter = false
-    @State private var diagnosticDocument: MuseDiagnosticDocument?
+    @State private var diagnosticExport: MuseCSVExport?
     @State private var preparingOvernightExport = false
     @State private var saveOvernightDiagnostics = false
     @State private var diagnosticExportError = false
@@ -56,10 +57,12 @@ struct MuseBedtimeView: View {
                             }
                         }
                     }
-                    if monitor.estimate == nil && !monitor.awaitingManualWakeup {
+                    if !monitor.isPauseTestRunning && monitor.estimate == nil && !monitor.awaitingManualWakeup {
                         connectionControls
                     }
                 }
+
+                pauseTestSection
 
                 Section("Overnight diagnostics") {
                     if monitor.isOvernightDiagnosticsRecording {
@@ -67,7 +70,7 @@ struct MuseBedtimeView: View {
                         Button("Finish diagnostic recording") { monitor.stopOvernightDiagnostics() }
                     } else if monitor.canConfigureOvernightDiagnostics {
                         Toggle("Save overnight EEG and motion", isOn: $saveOvernightDiagnostics)
-                        Text("Start overnight tracking to record. CARWatch keeps up to two hours ending at the last received signal.")
+                        Text("Start overnight tracking to save the complete recording as one CSV.")
                             .foregroundStyle(.secondary)
                     }
                     if monitor.overnightDiagnosticsFailed {
@@ -78,12 +81,12 @@ struct MuseBedtimeView: View {
                         Button {
                             exportOvernight(recording)
                         } label: {
-                            LabeledContent("Export overnight ZIP") {
+                            LabeledContent("Export overnight CSV") {
                                 Text(recording.startedAt, format: .dateTime.month().day().hour().minute())
                             }
                         }
                         .disabled(preparingOvernightExport)
-                        if recording.retainedChunkCount == 0 {
+                        if recording.hasSamples == false {
                             Text("No EEG or motion data in this recording.")
                                 .foregroundStyle(.secondary)
                         }
@@ -151,6 +154,10 @@ struct MuseBedtimeView: View {
             .onAppear {
                 monitor.refresh()
                 monitor.loadOvernightRecordings()
+                if let backup = alarmVM.nextBackupWakeup(),
+                   backup.date.addingTimeInterval(-3 * 60 * 60) > Date() {
+                    overnightResumeAt = backup.date.addingTimeInterval(-3 * 60 * 60)
+                }
             }
             .onReceive(clock) { date in
                 now = date
@@ -159,14 +166,16 @@ struct MuseBedtimeView: View {
             .onDisappear { monitor.closePreview() }
             .fileExporter(
                 isPresented: $showDiagnosticExporter,
-                document: diagnosticDocument,
-                contentType: .zip,
-                defaultFilename: diagnosticDocument?.filename
-            ) { result in
-                diagnosticDocument = nil
-                if case .failure = result { diagnosticExportError = true }
-            }
-            .alert("Could not export the diagnostic log", isPresented: $diagnosticExportError) {
+                item: diagnosticExport,
+                contentTypes: [.commaSeparatedText],
+                defaultFilename: diagnosticExport?.filename,
+                onCompletion: { result in
+                    diagnosticExport = nil
+                    if case .failure = result { diagnosticExportError = true }
+                },
+                onCancellation: { diagnosticExport = nil }
+            )
+            .alert("Could not export the overnight CSV", isPresented: $diagnosticExportError) {
                 Button("OK", role: .cancel) { }
             }
             .onChange(of: scenePhase) { _, phase in
@@ -175,23 +184,89 @@ struct MuseBedtimeView: View {
         }
     }
 
+    private var pauseTestSection: some View {
+        Section("Muse pause and resume test") {
+            if let test = monitor.pauseTest {
+                testTime("Pause requested", at: test.pausedAt)
+                testTime("Target resume time", at: test.target)
+                if let quietObservedAt = test.quietObservedAt {
+                    testTime("EEG and motion paused", at: quietObservedAt)
+                }
+                if let battery = test.batteryAtPause {
+                    LabeledContent("Battery at pause", value: "\(battery)%")
+                }
+                if let disconnectedAt = test.disconnectedAt {
+                    testTime("Bluetooth disconnected", at: disconnectedAt)
+                }
+                if let requestedAt = test.resumeRequestedAt {
+                    testTime("Resume requested", at: requestedAt)
+                    if let source = test.resumeSource {
+                        switch source {
+                        case .manual: Text("Resume started manually.")
+                        case .appTimer: Text("Resume started by CARWatch.")
+                        case .backgroundRefresh: Text("Resume started by iOS background refresh.")
+                        }
+                    }
+                }
+                if let firstEEGAt = test.firstEEGAt {
+                    testTime("First EEG after resume", at: firstEEGAt)
+                }
+                if let firstMotionAt = test.firstMotionAt {
+                    testTime("First motion after resume", at: firstMotionAt)
+                }
+                if let outcome = test.outcome {
+                    switch outcome {
+                    case .resumed: Text("Muse EEG and motion resumed.")
+                    case .timedOut: Text("Muse EEG and motion did not both resume.")
+                    case .cancelled: Text("Test cancelled.")
+                    case .pauseFailed: Text("Muse sensor data continued after the pause request.")
+                    }
+                } else {
+                    if !test.backgroundScheduled {
+                        Text("Background scheduling was unavailable. Open Muse EEG at the target time or use Resume now.")
+                            .foregroundStyle(.secondary)
+                    }
+                    if test.resumeRequestedAt == nil {
+                        Button("Resume now") { monitor.resumePauseTest() }
+                    }
+                    Button("Cancel test", role: .cancel) { monitor.cancelPauseTest() }
+                }
+            }
+
+            if !monitor.isPauseTestRunning {
+                Button("Quick test · 3 minutes") {
+                    monitor.startPauseTest(resumeAt: Date().addingTimeInterval(3 * 60))
+                }
+                .disabled(!monitor.canStartPauseTest)
+                DatePicker("Overnight resume time", selection: $overnightResumeAt, in: now...)
+                Button("Start overnight pause test") {
+                    monitor.startPauseTest(resumeAt: overnightResumeAt)
+                }
+                .disabled(!monitor.canStartPauseTest || overnightResumeAt.timeIntervalSince(now) <= 10)
+                Text("Connect Muse and wait for live EEG before starting. iOS may delay an automatic resume while the phone is locked.")
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func testTime(_ label: LocalizedStringKey, at date: Date) -> some View {
+        LabeledContent(label) {
+            Text(date, format: .dateTime.month().day().hour().minute().second())
+        }
+    }
+
     private func exportOvernight(_ recording: MuseOvernightDiagnostics.Recording) {
         preparingOvernightExport = true
         Task { @MainActor in
             defer { preparingOvernightExport = false }
             do {
-                let data = try await Task.detached(priority: .userInitiated) {
+                let id = recording.id
+                let csv = try await Task.detached(priority: .userInitiated) {
                     let root = try MuseOvernightDiagnostics.storageDirectory()
-                    let folder = MuseOvernightDiagnostics.recordingDirectory(recording.id, in: root)
-                    let archive = FileManager.default.temporaryDirectory
-                        .appendingPathComponent(UUID().uuidString + ".zip")
-                    defer { try? FileManager.default.removeItem(at: archive) }
-                    try FileManager.default.zipItem(at: folder, to: archive,
-                                                     shouldKeepParent: false, compressionMethod: .deflate)
-                    return try Data(contentsOf: archive)
+                    return try MuseOvernightDiagnostics.csvForExport(id, in: root)
                 }.value
                 let date = recording.startedAt.formatted(.iso8601.year().month().day().dateSeparator(.dash))
-                diagnosticDocument = MuseDiagnosticDocument(data: data, filename: "CARWatch-Muse-Overnight-\(date).zip")
+                diagnosticExport = MuseCSVExport(url: csv, filename: "CARWatch-Muse-Overnight-\(date).csv")
                 showDiagnosticExporter = true
             } catch {
                 diagnosticExportError = true
@@ -210,7 +285,7 @@ struct MuseBedtimeView: View {
     }
 
     private var canStartTracking: Bool {
-        guard monitor.isConnected, monitor.usableChannels >= 2, let lastSignal = monitor.lastSignalAt,
+        guard !monitor.isPauseTestRunning, monitor.isConnected, monitor.usableChannels >= 2, let lastSignal = monitor.lastSignalAt,
               now.timeIntervalSince(lastSignal) < 3 else { return false }
         return backupReady
     }
@@ -258,25 +333,13 @@ struct MuseBedtimeView: View {
 }
 
 
-private struct MuseDiagnosticDocument: FileDocument {
-    static let readableContentTypes: [UTType] = [.zip]
-    let data: Data
+private struct MuseCSVExport: Transferable {
+    let url: URL
     let filename: String
 
-    init(data: Data, filename: String) {
-        self.data = data
-        self.filename = filename
-    }
-
-    init(configuration: ReadConfiguration) throws {
-        guard let data = configuration.file.regularFileContents else {
-            throw CocoaError(.fileReadCorruptFile)
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(exportedContentType: .commaSeparatedText) { recording in
+            SentTransferredFile(recording.url)
         }
-        self.data = data
-        filename = configuration.file.preferredFilename ?? "CARWatch-Muse-Overnight.zip"
-    }
-
-    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
-        FileWrapper(regularFileWithContents: data)
     }
 }

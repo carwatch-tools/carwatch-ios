@@ -72,13 +72,14 @@ enum AthenaPacket {
 
 // Pilot heuristic. Thresholds require validation against independently scored wake times.
 final class AthenaWakeDetector {
-    static let version = "athena-pilot-3"
+    static let version = "athena-pilot-4"
     static let wakeWindow: TimeInterval = 90 * 60
     static let minimumSession: TimeInterval = 2 * 60 * 60
 
     struct Estimate: Codable, Equatable {
         let onset: Date
         let detectedAt: Date
+        var method: String?
     }
 
     enum ChannelQuality: String, Codable {
@@ -114,8 +115,13 @@ final class AthenaWakeDetector {
     private var lastMotion: Date?
     private var lastMovement: Date?
     private var secondStartedAt: Date?
-    private var sleepSeconds = 0
-    private var sleepEstablished = false
+    private var sleepEvidence: [(date: Date, sleepLike: Bool)] = []
+    private var motionEpisodeStartedAt: Date?
+    private var strongMotionSecond: TimeInterval?
+    private var strongMotionSamples = 0
+    private var strongMotionSeconds: [Date] = []
+    private var wakeLikeWindows: [Date] = []
+    private(set) var sleepEstablished = false
     private var unusableSeconds = 0
     private var wakeSeconds = 0
     private var wakeStart: Date?
@@ -127,7 +133,8 @@ final class AthenaWakeDetector {
         lastEEG = nil
         lastMotion = nil
         lastMovement = nil
-        sleepSeconds = 0
+        resetMotionEvidence()
+        sleepEvidence.removeAll(keepingCapacity: true)
         sleepEstablished = false
         unusableSeconds = 0
         wakeSeconds = 0
@@ -136,7 +143,24 @@ final class AthenaWakeDetector {
 
     func addMotion(_ degreesPerSecond: Double, at date: Date) {
         lastMotion = date
-        if degreesPerSecond >= 15 { lastMovement = date }
+        guard degreesPerSecond >= 15 else { return }
+        if lastMovement.map({ date.timeIntervalSince($0) > 10 }) ?? true {
+            resetMotionEvidence()
+            motionEpisodeStartedAt = date
+        }
+        lastMovement = date
+
+        guard degreesPerSecond >= 40 else { return }
+        let second = floor(date.timeIntervalSinceReferenceDate)
+        if strongMotionSecond != second {
+            strongMotionSecond = second
+            strongMotionSamples = 0
+        }
+        strongMotionSamples += 1
+        if strongMotionSamples == 8 {
+            strongMotionSeconds.removeAll { date.timeIntervalSince($0) >= 12 }
+            strongMotionSeconds.append(date)
+        }
     }
 
     func addEEG(
@@ -150,7 +174,7 @@ final class AthenaWakeDetector {
         if (gap ?? .infinity) > Athena50HzNotch.resetGap {
             clearWindow()
             channelQuality = []
-            sleepSeconds = 0
+            wakeLikeWindows.removeAll(keepingCapacity: true)
             resetWakeRun()
             for channel in filters.indices {
                 filters[channel].reset(to: samples[channel])
@@ -178,8 +202,11 @@ final class AthenaWakeDetector {
         guard features.count >= 2, (0.5...1.5).contains(secondsElapsed),
               let lastMotion, abs(date.timeIntervalSince(lastMotion)) < 3 else {
             unusableSeconds += 1
-            if unusableSeconds >= 15 { sleepEstablished = false }
-            sleepSeconds = 0
+            if unusableSeconds >= 15 {
+                sleepEstablished = false
+                sleepEvidence.removeAll(keepingCapacity: true)
+                resetMotionEvidence()
+            }
             resetWakeRun()
             return nil
         }
@@ -188,14 +215,22 @@ final class AthenaWakeDetector {
         let moving = lastMovement.map { abs(date.timeIntervalSince($0)) <= 3 } ?? false
         let sleepLike = features.filter { $0.slow >= $0.fast * 3 }.count >= 2 && !moving
         let wakeLike = features.filter { $0.fast >= $0.slow }.count >= 2
-        if sleepLike {
-            sleepSeconds += 1
-            if sleepSeconds >= 150 { sleepEstablished = true }
-        } else {
-            sleepSeconds = 0
+        if !sleepEstablished { recordSleepEvidence(at: date, sleepLike: sleepLike) }
+
+        guard let detectionFrom, secondStartedAt >= detectionFrom, sleepEstablished else {
+            resetWakeRun()
+            return nil
         }
 
-        guard let detectionFrom, secondStartedAt >= detectionFrom, sleepEstablished, wakeLike else {
+        wakeLikeWindows.removeAll { date.timeIntervalSince($0) >= 15 }
+        if wakeLike { wakeLikeWindows.append(date) }
+        if let motionEpisodeStartedAt, motionEpisodeStartedAt >= detectionFrom,
+           strongMotionSeconds.filter({ date.timeIntervalSince($0) < 12 }).count >= 5,
+           wakeLikeWindows.count >= 2 {
+            return Estimate(onset: motionEpisodeStartedAt, detectedAt: date, method: "motion_and_eeg")
+        }
+
+        guard wakeLike else {
             resetWakeRun()
             return nil
         }
@@ -203,7 +238,27 @@ final class AthenaWakeDetector {
         wakeSeconds += 1
         guard wakeSeconds >= 60, let wakeStart, let lastMovement,
               date.timeIntervalSince(lastMovement) < 120 else { return nil }
-        return Estimate(onset: wakeStart, detectedAt: date)
+        return Estimate(onset: wakeStart, detectedAt: date, method: "sustained_eeg")
+    }
+
+    private func recordSleepEvidence(at date: Date, sleepLike: Bool) {
+        sleepEvidence.removeAll { date.timeIntervalSince($0.date) >= 5 * 60 }
+        sleepEvidence.append((date, sleepLike))
+        guard sleepLike, sleepEvidence.count >= 150, let first = sleepEvidence.first else { return }
+
+        // Permit brief interruptions while requiring usable EEG across most of the interval.
+        let interval = date.timeIntervalSince(first.date) + 1
+        guard Double(sleepEvidence.count) >= 0.75 * interval else { return }
+        sleepEstablished = sleepEvidence.filter(\.sleepLike).count >= 150
+        if sleepEstablished { sleepEvidence.removeAll(keepingCapacity: true) }
+    }
+
+    private func resetMotionEvidence() {
+        motionEpisodeStartedAt = nil
+        strongMotionSecond = nil
+        strongMotionSamples = 0
+        strongMotionSeconds.removeAll(keepingCapacity: true)
+        wakeLikeWindows.removeAll(keepingCapacity: true)
     }
 
     private func clearWindow() {

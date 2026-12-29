@@ -1,3 +1,4 @@
+import BackgroundTasks
 import CoreBluetooth
 import SwiftUI
 
@@ -7,6 +8,28 @@ final class MuseOvernightMonitor: NSObject, ObservableObject {
     struct Device: Identifiable {
         let id: UUID
         let name: String
+    }
+
+    struct PauseTest: Codable {
+        let pausedAt: Date
+        let target: Date
+        let batteryAtPause: Int?
+        var backgroundScheduled = false
+        var quietObservedAt: Date?
+        var disconnectedAt: Date?
+        var resumeRequestedAt: Date?
+        var resumeSource: ResumeSource?
+        var firstEEGAt: Date?
+        var firstMotionAt: Date?
+        var outcome: Outcome?
+
+        enum ResumeSource: String, Codable {
+            case manual, appTimer, backgroundRefresh
+        }
+
+        enum Outcome: String, Codable {
+            case resumed, timedOut, cancelled, pauseFailed
+        }
     }
 
     private struct Night: Codable {
@@ -28,6 +51,7 @@ final class MuseOvernightMonitor: NSObject, ObservableObject {
     @Published private(set) var pairedName: String?
     @Published private(set) var firmware: String?
     @Published private var night: Night?
+    @Published private(set) var pauseTest: PauseTest?
     @Published private(set) var overnightRecordings: [MuseOvernightDiagnostics.Recording] = []
     @Published private(set) var overnightDiagnosticsFailed = false
 
@@ -35,12 +59,21 @@ final class MuseOvernightMonitor: NSObject, ObservableObject {
     var canConfigureOvernightDiagnostics: Bool { night == nil }
     private var keepsOvernightConnection: Bool { isTracking || isOvernightDiagnosticsRecording }
 
+    var isPauseTestRunning: Bool { pauseTest != nil && pauseTest?.outcome == nil }
+    var canStartPauseTest: Bool {
+        night == nil && !isPauseTestRunning && isConnected
+            && lastSignalAt.map { abs(Date().timeIntervalSince($0)) < 3 } == true
+    }
+
+    private var isWaitingToResume: Bool { isPauseTestRunning && pauseTest?.resumeRequestedAt == nil }
+
     var isTracking: Bool { night != nil && night?.estimate == nil && night?.backupTimeReached != true }
     var awaitingManualWakeup: Bool { night?.backupTimeReached == true }
     var isConnected: Bool { peripheral?.state == .connected }
     var isBusy: Bool { scanRequested || peripheral != nil }
     var estimate: AthenaWakeDetector.Estimate? { night?.estimate }
 
+    static let pauseTestTaskID = "org.carwatch.muse.pause-test"
     static let alertPrefix = "muse-wakeup-"
     private static let streamingPreset = "p21" // Four EEG channels and IMU, with the optical LEDs off.
     private static let service = CBUUID(string: "FE8D")
@@ -49,6 +82,7 @@ final class MuseOvernightMonitor: NSObject, ObservableObject {
     private static let secondary = CBUUID(string: "273E0014-4C4D-454D-96BE-F03BAC821358")
 
     private let defaults = UserDefaults.standard
+    private let pauseTestKey = "muse.pauseTest"
     private let nightKey = "muse.overnightSession"
     private let deviceKey = "muse.deviceID"
     private let nameKey = "muse.deviceName"
@@ -59,6 +93,9 @@ final class MuseOvernightMonitor: NSObject, ObservableObject {
     private var discovered: [UUID: CBPeripheral] = [:]
     private var powerOnAction: (() -> Void)?
     private var scanRequested = false
+    private var pauseTestTimer: Task<Void, Never>?
+    private var pauseBackgroundTask: BGAppRefreshTask?
+    private var lastSensorPacketWhilePaused: Date?
     private var streamTask: Task<Void, Never>?
     private var scanTask: Task<Void, Never>?
     private var connectTask: Task<Void, Never>?
@@ -77,9 +114,21 @@ final class MuseOvernightMonitor: NSObject, ObservableObject {
         if let data = defaults.data(forKey: nightKey) {
             night = try? JSONDecoder().decode(Night.self, from: data)
         }
+        if let data = defaults.data(forKey: pauseTestKey) {
+            pauseTest = try? JSONDecoder().decode(PauseTest.self, from: data)
+        }
     }
 
     func restoreMonitoring() {
+        if isPauseTestRunning {
+            if isWaitingToResume {
+                whenPoweredOn {}
+                armPauseTestTimer()
+            } else {
+                reconnect()
+                armPauseTestTimer()
+            }
+        }
         guard night != nil else { return }
         configureStudyLoggerIfNeeded()
         if let night, night.savesOvernightDiagnostics == true {
@@ -96,6 +145,7 @@ final class MuseOvernightMonitor: NSObject, ObservableObject {
     }
 
     func refresh(at now: Date = Date()) {
+        refreshPauseTest(at: now)
         guard var night, now >= night.backupAt else { return }
         let wasCapturing = isOvernightDiagnosticsRecording
         finishOvernightDiagnostics(at: night.backupAt, reason: "backup_time_reached")
@@ -205,7 +255,7 @@ final class MuseOvernightMonitor: NSObject, ObservableObject {
             guard let self, self.peripheral == nil else { return }
             if let device = self.central?.retrievePeripherals(withIdentifiers: [id]).first {
                 self.connect(device)
-            } else if self.keepsOvernightConnection {
+            } else if self.keepsOvernightConnection || self.isPauseTestRunning {
                 self.status = "Muse connection lost"
             } else {
                 self.scan()
@@ -215,7 +265,7 @@ final class MuseOvernightMonitor: NSObject, ObservableObject {
 
     func start(backupAt: Date, alertOnDetection: Bool, saveOvernightDiagnostics: Bool = false) {
         let now = Date()
-        guard isConnected, usableChannels >= 2, let lastSignalAt,
+        guard !isPauseTestRunning, isConnected, usableChannels >= 2, let lastSignalAt,
               abs(now.timeIntervalSince(lastSignalAt)) < 3, backupAt > now, night == nil else { return }
         configureStudyLoggerIfNeeded()
         detector.reset()
@@ -276,7 +326,7 @@ final class MuseOvernightMonitor: NSObject, ObservableObject {
     }
 
     func closePreview() {
-        guard !keepsOvernightConnection else { return }
+        guard !keepsOvernightConnection, !isPauseTestRunning else { return }
         stopConnection()
         if awaitingManualWakeup {
             status = "No Muse wake-up estimate"
@@ -286,6 +336,7 @@ final class MuseOvernightMonitor: NSObject, ObservableObject {
     }
 
     func resetForStudy() {
+        if isPauseTestRunning { cancelPauseTest() }
         finish(reason: "study_reset")
         defaults.removeObject(forKey: deviceKey)
         defaults.removeObject(forKey: nameKey)
@@ -316,7 +367,7 @@ final class MuseOvernightMonitor: NSObject, ObservableObject {
         } else {
             central?.connect(device)
         }
-        if !keepsOvernightConnection {
+        if !keepsOvernightConnection && !isPauseTestRunning {
             connectTask?.cancel()
             connectTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .seconds(20))
@@ -354,6 +405,7 @@ final class MuseOvernightMonitor: NSObject, ObservableObject {
     }
 
     private func fail(_ message: LocalizedStringKey) {
+        if isPauseTestRunning { finishPauseTest(.timedOut) }
         if isTracking { log("MUSE_CONNECTION_FAILED") }
         stopConnection()
         status = message
@@ -365,22 +417,39 @@ final class MuseOvernightMonitor: NSObject, ObservableObject {
             let commands = ["v6", "s", "h", Self.streamingPreset, "s", "dc001", "dc001", "L1", "s"]
             for token in commands {
                 guard !Task.isCancelled, let device, device.state == .connected else { return }
-                let payload = Array((token + "\n").utf8)
-                let writeType: CBCharacteristicWriteType = control.properties.contains(.writeWithoutResponse)
-                    ? .withoutResponse : .withResponse
-                device.writeValue(Data([UInt8(payload.count)] + payload), for: control, type: writeType)
+                Self.sendCommand(token, to: device, control: control)
                 try? await Task.sleep(for: .milliseconds(200))
             }
             try? await Task.sleep(for: .seconds(4))
             guard !Task.isCancelled, let self, self.lastSignalAt == nil,
                   let device, device.state == .connected else { return }
             // Some Athena firmware revisions use the legacy start token.
-            device.writeValue(Data([2, 0x64, 0x0a]), for: control, type:
-                control.properties.contains(.writeWithoutResponse) ? .withoutResponse : .withResponse)
+            Self.sendCommand("d", to: device, control: control)
         }
     }
 
+    private static func sendCommand(_ command: String, to device: CBPeripheral, control: CBCharacteristic) {
+        let payload = Array((command + "\n").utf8)
+        let type: CBCharacteristicWriteType = control.properties.contains(.writeWithoutResponse)
+            ? .withoutResponse : .withResponse
+        device.writeValue(Data([UInt8(payload.count)] + payload), for: control, type: type)
+    }
+
     private func receiveSignals(_ data: Data, at date: Date) {
+        if isWaitingToResume {
+            var receivedSensorData = false
+            AthenaPacket.decode(data) { _, _, _, _ in receivedSensorData = true }
+                motion: { _ in receivedSensorData = true } battery: { _ in }
+            if receivedSensorData {
+                lastSensorPacketWhilePaused = date
+                if let pauseTest, date.timeIntervalSince(pauseTest.pausedAt) >= 10 {
+                    finishPauseTest(.pauseFailed)
+                    status = "Muse sensor data continued after the pause request"
+                }
+            }
+            refresh(at: date)
+            return
+        }
         refresh(at: date)
         guard let peripheral else { return }
         let detectionFrom = isTracking ? night.map {
@@ -392,7 +461,9 @@ final class MuseOvernightMonitor: NSObject, ObservableObject {
         } : nil
         var overnightFrame = overnightCapture.map { _ in MuseOvernightDiagnostics.Frame() }
         var eegSamples = 0
+        var receivedMotion = false
         var result: AthenaWakeDetector.Estimate?
+        let hadEstablishedSleep = detector.sleepEstablished
         AthenaPacket.decode(data) { a, b, c, d in
             overnightFrame?.addEEG(a, b, c, d)
             eegSamples += 1
@@ -400,6 +471,7 @@ final class MuseOvernightMonitor: NSObject, ObservableObject {
                 result = estimate
             }
         } motion: { value in
+            receivedMotion = true
             overnightFrame?.addMotion(value)
             self.detector.addMotion(value, at: date)
         } battery: { percent in
@@ -411,6 +483,15 @@ final class MuseOvernightMonitor: NSObject, ObservableObject {
             } catch {
                 overnightDiagnosticsFailed = true
                 finishOvernightDiagnostics(at: date, reason: "storage_error")
+            }
+        }
+
+        if recordResumedSignals(at: date, eeg: eegSamples > 0, motion: receivedMotion) {
+            finishPauseTest(.resumed)
+            if UIApplication.shared.applicationState != .active {
+                stopConnection()
+                status = "Muse resume test complete"
+                return
             }
         }
 
@@ -436,6 +517,9 @@ final class MuseOvernightMonitor: NSObject, ObservableObject {
                     "channel_quality": channelQuality.map(\.rawValue)
                 ])
             }
+        }
+        if isTracking, hadEstablishedSleep != detector.sleepEstablished {
+            log(detector.sleepEstablished ? "MUSE_SLEEP_ESTABLISHED" : "MUSE_SLEEP_EVIDENCE_LOST")
         }
         if let result { record(result) }
     }
@@ -488,6 +572,7 @@ final class MuseOvernightMonitor: NSObject, ObservableObject {
         log("MUSE_WAKEUP_ESTIMATED", fields: [
             "estimated_wakeup_ms": getUnixTimeMillisFromDate(estimate.onset),
             "detected_ms": getUnixTimeMillisFromDate(estimate.detectedAt),
+            "detection_method": estimate.method ?? "unknown",
             "usable_channels": detector.channelQuality.filter { $0 == .usable }.count
         ])
         if isOvernightDiagnosticsRecording {
@@ -529,6 +614,167 @@ final class MuseOvernightMonitor: NSObject, ObservableObject {
     }
 }
 
+extension MuseOvernightMonitor {
+    func registerPauseTestBackgroundTask() {
+        BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.pauseTestTaskID, using: .main) { [weak self] task in
+            guard let self, let task = task as? BGAppRefreshTask else {
+                task.setTaskCompleted(success: false)
+                return
+            }
+            guard self.isPauseTestRunning else {
+                task.setTaskCompleted(success: false)
+                return
+            }
+            self.pauseBackgroundTask = task
+            task.expirationHandler = { [weak self, weak task] in
+                DispatchQueue.main.async {
+                    guard let self, let task, self.pauseBackgroundTask === task else { return }
+                    self.finishPauseTest(.timedOut)
+                }
+            }
+            self.resumePauseTest(source: .backgroundRefresh)
+        }
+    }
+
+    func startPauseTest(resumeAt: Date) {
+        let now = Date()
+        guard canStartPauseTest, resumeAt.timeIntervalSince(now) > 10, let device = peripheral,
+              let control = device.services?.flatMap({ $0.characteristics ?? [] })
+                .first(where: { $0.uuid == Self.control }) else { return }
+        configureStudyLoggerIfNeeded()
+        var test = PauseTest(pausedAt: now, target: resumeAt, batteryAtPause: battery)
+        let request = BGAppRefreshTaskRequest(identifier: Self.pauseTestTaskID)
+        request.earliestBeginDate = resumeAt
+        do {
+            try BGTaskScheduler.shared.submit(request)
+            test.backgroundScheduled = true
+        } catch {
+            // Foreground and manual resume remain available.
+        }
+        updatePauseTest(test, event: "MUSE_PAUSE_TEST_STARTED")
+        lastSensorPacketWhilePaused = nil
+        streamTask?.cancel()
+        streamTask = nil
+        clearSignal()
+        Self.sendCommand("h", to: device, control: control)
+        status = "Muse stream pause requested"
+        armPauseTestTimer()
+    }
+
+    func resumePauseTest(source: PauseTest.ResumeSource = .manual) {
+        guard isWaitingToResume, var test = pauseTest else { return }
+        let now = Date()
+        markQuietConnection(&test, at: now)
+        test.resumeRequestedAt = now
+        test.resumeSource = source
+        updatePauseTest(test, event: "MUSE_PAUSE_TEST_RESUME_REQUESTED")
+        BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.pauseTestTaskID)
+        status = "Resuming Muse EEG…"
+        if let device = peripheral, device.state == .connected {
+            let characteristics = device.services?.flatMap { $0.characteristics ?? [] } ?? []
+            startWhenSubscribed(device, characteristics: characteristics)
+            if streamTask == nil { device.discoverServices([Self.service]) }
+        } else if peripheral?.state != .connecting {
+            peripheral = nil
+            reconnect()
+        }
+        armPauseTestTimer()
+    }
+
+    func cancelPauseTest() {
+        guard isPauseTestRunning else { return }
+        finishPauseTest(.cancelled)
+        stopConnection()
+        status = "Muse disconnected"
+    }
+
+    func refreshPauseTest(at now: Date = Date()) {
+        guard isPauseTestRunning, var test = pauseTest else { return }
+        if let request = test.resumeRequestedAt {
+            if now.timeIntervalSince(request) >= 30 {
+                finishPauseTest(.timedOut)
+            }
+            return
+        }
+
+        if markQuietConnection(&test, at: now) {
+            updatePauseTest(test, event: "MUSE_PAUSE_TEST_STREAM_QUIET")
+            status = "Muse stream paused"
+        }
+        if now >= test.target { resumePauseTest(source: .appTimer) }
+    }
+
+    @discardableResult
+    private func markQuietConnection(_ test: inout PauseTest, at date: Date) -> Bool {
+        guard isConnected, test.quietObservedAt == nil,
+              date.timeIntervalSince(lastSensorPacketWhilePaused ?? test.pausedAt) >= 3 else { return false }
+        test.quietObservedAt = date
+        return true
+    }
+
+    private func notePauseTestDisconnect() {
+        guard isPauseTestRunning, var test = pauseTest, test.disconnectedAt == nil else { return }
+        test.disconnectedAt = Date()
+        updatePauseTest(test, event: "MUSE_PAUSE_TEST_DISCONNECTED")
+    }
+
+    private func armPauseTestTimer() {
+        pauseTestTimer?.cancel()
+        guard let test = pauseTest, test.outcome == nil else { return }
+        let deadline = test.resumeRequestedAt?.addingTimeInterval(30) ?? test.target
+        pauseTestTimer = Task { @MainActor [weak self] in
+            if test.resumeRequestedAt == nil {
+                try? await Task.sleep(for: .seconds(5))
+                guard !Task.isCancelled else { return }
+                self?.refreshPauseTest(at: Date())
+            }
+            try? await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow)))
+            guard !Task.isCancelled else { return }
+            self?.refreshPauseTest(at: Date())
+        }
+    }
+
+    private func recordResumedSignals(at date: Date, eeg: Bool, motion: Bool) -> Bool {
+        guard isPauseTestRunning, var test = pauseTest, let requestedAt = test.resumeRequestedAt,
+              date >= requestedAt else { return false }
+        let sawFirstEEG = eeg && test.firstEEGAt == nil
+        let sawFirstMotion = motion && test.firstMotionAt == nil
+        if sawFirstEEG { test.firstEEGAt = date }
+        if sawFirstMotion { test.firstMotionAt = date }
+        if sawFirstEEG || sawFirstMotion {
+            updatePauseTest(test, event: "MUSE_PAUSE_TEST_SIGNAL_RECEIVED")
+        }
+        return test.firstEEGAt != nil && test.firstMotionAt != nil
+    }
+
+    private func finishPauseTest(_ outcome: PauseTest.Outcome) {
+        guard isPauseTestRunning, var test = pauseTest else { return }
+        test.outcome = outcome
+        updatePauseTest(test, event: "MUSE_PAUSE_TEST_FINISHED")
+        pauseTestTimer?.cancel()
+        pauseTestTimer = nil
+        BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.pauseTestTaskID)
+        pauseBackgroundTask?.setTaskCompleted(success: outcome == .resumed)
+        pauseBackgroundTask = nil
+
+        if outcome == .timedOut {
+            stopConnection()
+            status = "Muse EEG and motion did not both resume"
+        }
+    }
+
+    private func updatePauseTest(_ test: PauseTest, event: String) {
+        pauseTest = test
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .millisecondsSince1970
+        if let data = try? encoder.encode(test),
+           let fields = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            Logger.instance.log(tag: event, message: fields)
+        }
+        defaults.set(try? JSONEncoder().encode(test), forKey: pauseTestKey)
+    }
+}
+
 extension MuseOvernightMonitor: CBCentralManagerDelegate {
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         switch central.state {
@@ -537,6 +783,7 @@ extension MuseOvernightMonitor: CBCentralManagerDelegate {
             powerOnAction = nil
             action?()
         case .poweredOff:
+            notePauseTestDisconnect()
             checkpointOvernightDiagnostics()
             if isTracking, peripheral != nil { log("MUSE_BLUETOOTH_OFF") }
             clearSignal()
@@ -553,7 +800,8 @@ extension MuseOvernightMonitor: CBCentralManagerDelegate {
     func centralManager(_ central: CBCentralManager, willRestoreState state: [String: Any]) {
         guard let restored = state[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral] else { return }
         for device in restored {
-            guard keepsOvernightConnection, device.identifier.uuidString == defaults.string(forKey: deviceKey) else {
+            guard keepsOvernightConnection || isPauseTestRunning,
+                  device.identifier.uuidString == defaults.string(forKey: deviceKey) else {
                 central.cancelPeripheralConnection(device)
                 continue
             }
@@ -564,7 +812,7 @@ extension MuseOvernightMonitor: CBCentralManagerDelegate {
                 guard let self, let device, self.peripheral == device else { return }
                 if device.state == .connected {
                     device.discoverServices([Self.service])
-                } else if device.state == .disconnected {
+                } else if device.state == .disconnected, !self.isWaitingToResume {
                     self.central?.connect(device)
                 }
             }
@@ -599,6 +847,7 @@ extension MuseOvernightMonitor: CBCentralManagerDelegate {
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral device: CBPeripheral, error: Error?) {
         guard device == peripheral else { return }
         let fields = connectionLogFields(error)
+        notePauseTestDisconnect()
         streamTask?.cancel()
         streamTask = nil
         clearSignal()
@@ -607,6 +856,16 @@ extension MuseOvernightMonitor: CBCentralManagerDelegate {
         lastLoggedBattery = nil
         controlBuffer.removeAll()
         checkpointOvernightDiagnostics()
+        if isPauseTestRunning {
+            peripheral = nil
+            if isWaitingToResume {
+                status = "Muse disconnected during pause"
+                refresh()
+            } else {
+                reconnect()
+            }
+            return
+        }
         refresh()
         if keepsOvernightConnection {
             log("MUSE_DISCONNECTED", fields: fields)
@@ -660,7 +919,7 @@ extension MuseOvernightMonitor: CBPeripheralDelegate {
     }
 
     private func startWhenSubscribed(_ device: CBPeripheral, characteristics: [CBCharacteristic]) {
-        guard streamTask == nil, let control = characteristics.first(where: { $0.uuid == Self.control }),
+        guard !isWaitingToResume, streamTask == nil, let control = characteristics.first(where: { $0.uuid == Self.control }),
               control.isNotifying, characteristics.contains(where: { $0.uuid == Self.eeg && $0.isNotifying }) else { return }
         beginStreaming(device, control: control)
     }
